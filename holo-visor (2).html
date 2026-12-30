@@ -1,0 +1,679 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Holo Visor</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fontsource/saira-semi-condensed@5/300.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fontsource/saira-semi-condensed@5/500.css">
+<style>
+  :root { --ice:#a9e8ff; --line:#3f9fd6; --amber:#ffb65c; --deep:#03080f; --font:"Saira Semi Condensed","Segoe UI",system-ui,sans-serif; }
+  * { box-sizing:border-box; margin:0; }
+  html,body { height:100%; overflow:hidden; background:var(--deep); color:var(--ice); font-family:var(--font); }
+  #world { position:fixed; inset:0; background:radial-gradient(ellipse at 50% 55%,#0b2136 0%,#050d18 55%,#020509 100%); display:flex; }
+  #world video { flex:1; min-width:0; height:100%; object-fit:cover; opacity:0; transition:opacity .6s; filter:brightness(.55) saturate(.8); }
+  #world video + video { display:none; }
+  body.see #world video { opacity:1; }
+  body.front #world video { transform:scaleX(-1); }
+  body.split #world video + video { display:block; }
+  /* Black counts as transparent, so the hologram adds light to whatever is behind it */
+  #holo { position:fixed; inset:0; width:100%; height:100%; display:block; mix-blend-mode:screen; touch-action:none; }
+
+  #gate { position:fixed; inset:0; display:grid; align-content:center; justify-items:start; gap:22px; padding:clamp(24px,8vw,120px); transition:opacity .6s,visibility .6s; background:linear-gradient(90deg,#03080fee 0%,#03080faa 55%,transparent 100%); }
+  #gate.gone { opacity:0; visibility:hidden; }
+  h1 { font-weight:300; font-size:clamp(44px,8vw,104px); line-height:.95; color:#eafaff; }
+  #gate p { max-width:46ch; font-size:18px; line-height:1.5; color:#a5c6d6; }
+  #gate .row { display:flex; flex-wrap:wrap; gap:12px; }
+  button { font:500 16px/1 var(--font); color:var(--ice); background:#0a2236cc; border:1px solid #2c6d94; padding:14px 18px; min-height:44px; cursor:pointer; }
+  button:hover { background:#123a58; }
+  button:focus-visible { outline:2px solid var(--amber); outline-offset:3px; }
+  button.main { background:var(--ice); color:#04121d; border-color:var(--ice); }
+  button.main:hover { background:#fff; }
+  button[aria-pressed=true] { border-color:var(--amber); color:var(--amber); }
+
+  #bar { position:fixed; left:50%; bottom:max(16px,env(safe-area-inset-bottom)); transform:translateX(-50%); display:flex; flex-wrap:wrap; justify-content:center; gap:8px; width:max-content; max-width:calc(100vw - 24px); transition:opacity .4s; }
+  #bar button { padding:10px 14px; font-size:15px; }
+  #bar.idle:not(:focus-within) { opacity:0; pointer-events:none; }
+  #bar[hidden] { display:none; }
+  #msg { position:fixed; top:max(16px,env(safe-area-inset-top)); left:50%; transform:translateX(-50%); width:max-content; max-width:calc(100vw - 32px); padding:10px 16px; background:#1d1203ee; border:1px solid var(--amber); color:#ffdcae; font-size:16px; line-height:1.4; }
+  #msg:empty { display:none; }
+</style>
+<script type="importmap">
+{"imports":{
+  "three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+  "three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+}}
+</script>
+</head>
+<body>
+<div id="world"><video id="cam" playsinline muted></video><video id="cam2" playsinline muted></video></div>
+<canvas id="holo"></canvas>
+
+<main id="gate">
+  <h1>Holo Visor</h1>
+  <p id="intro">A curved holographic screen that follows your head. Face a panel, then tap your thumb and forefinger together to open it. The webcam video never leaves this device.</p>
+  <div class="row">
+    <button class="main" id="goCam">Start with camera</button>
+    <button id="goMouse">Use mouse instead</button>
+  </div>
+</main>
+
+<div id="bar" hidden>
+  <button id="bMode" title="Key: M"></button>
+  <button id="bSee" title="Key: V" aria-pressed="false">Camera view</button>
+  <button id="bCentre" title="Key: C">Recentre</button>
+  <button id="bSplit" title="Key: S" aria-pressed="false">Headset split</button>
+  <button id="bFull" title="Key: F">Full screen</button>
+</div>
+<div id="msg" role="status"></div>
+
+<script type="module">
+import * as THREE from 'three';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+
+/* ───────── Settings you may want to change ───────── */
+const CFG = {
+  followTurn: 0.5,   // how far the screen swings with your head (Follow mode)
+  followShift: 1.9,  // how far it slides when you move sideways
+  lookTurn: 2.0,     // how much a small head turn pans the view (Look mode)
+  glow: 0.5,         // bloom strength
+  radius: 2.4,       // curve radius: smaller = more tightly wrapped
+  pinchClose: 0.26,  // finger gap that counts as a tap (raise it if taps are missed)
+  pinchOpen: 0.42,   // gap needed before the next tap can register
+  camera: matchMedia('(pointer: coarse)').matches ? [1920, 1080, 60] : [1280, 720, 60],  // phone : computer. Width, height, frames per second: the camera gives the closest it supports
+  sharpness: 2,      // panel detail: 1 = basic, 2 = sharp, 3 = very sharp
+  trackFps: 40,      // tracking readings per second; higher reacts faster but costs frame rate
+  sound: true        // soft click when you select
+};
+const ICE = '#a9e8ff', LINE = '#3f9fd6', DIM = '#7db9d6', WHITE = '#f0fcff', AMBER = '#ffb65c';
+const FONT = '"Saira Semi Condensed","Segoe UI",system-ui,sans-serif';
+const HAND_LIB = 'https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/';
+const FACE_LIB = 'https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh@0.4.1633559619/';
+
+const $ = id => document.getElementById(id);
+const D2R = Math.PI / 180, clamp = THREE.MathUtils.clamp;
+const calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
+const phone = matchMedia('(pointer: coarse)').matches;
+const S = { input:'mouse', mode: phone ? 'look' : 'follow', see:false, split:false, started:false, t0:0, openAmt:0, faceSeen:0, face:null, best:null, open:null, handSeen:-1e9, gap:1, pulse:0, handsReady:false, fps:60, fpsLog:[] };
+
+/* Head pose. yaw + = your right, pitch + = up, roll + = right ear down. Radians. */
+const raw = { yaw:0, pitch:0, roll:0, x:0, y:0, z:0 };
+const head = { ...raw };
+
+/* ───────── Scene ───────── */
+const renderer = new THREE.WebGLRenderer({ canvas:$('holo'), antialias:true, powerPreference:'high-performance' });
+const maxRatio = Math.min(Math.max(devicePixelRatio, 1.25), phone ? 2 : 2.5);   // full screen resolution, lowered only if frames drop
+let ratio = maxRatio;
+renderer.setClearColor(0x000000, 1);
+renderer.outputColorSpace = THREE.LinearSRGBColorSpace;   // colours are authored as final screen values
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(62, 1, 0.05, 50);
+const stereo = new THREE.StereoCamera(); stereo.eyeSep = 0.064;
+const rig = new THREE.Group(); scene.add(rig);
+
+const composer = new EffectComposer(renderer, new THREE.WebGLRenderTarget(4, 4, { type:THREE.HalfFloatType, samples:4 }));
+composer.addPass(new RenderPass(scene, camera));
+composer.addPass(new UnrealBloomPass(new THREE.Vector2(256, 256), CFG.glow, 0.55, 0.12));
+
+function resize() {
+  renderer.setPixelRatio(ratio);
+  renderer.setSize(innerWidth, innerHeight, false);
+  composer.setPixelRatio(renderer.getPixelRatio());
+  composer.setSize(innerWidth, innerHeight);
+}
+addEventListener('resize', resize); resize();
+
+/* A piece of the inside of a cylinder, wrapped around the viewer */
+function curved(arcDeg, h, r, seg = 40) {
+  const g = new THREE.PlaneGeometry(1, 1, seg, 1), p = g.attributes.position;
+  for (let i = 0; i < p.count; i++) {
+    const a = p.getX(i) * arcDeg * D2R;
+    p.setXYZ(i, Math.sin(a) * r, p.getY(i) * h, -Math.cos(a) * r);
+  }
+  g.computeBoundingSphere();
+  return g;
+}
+
+const VERT = `varying vec2 vUv; void main(){ vUv=uv; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.); }`;
+const blend = { transparent:true, depthWrite:false, depthTest:false, blending:THREE.AdditiveBlending, side:THREE.DoubleSide };
+
+function holoMaterial(tex) {
+  return new THREE.ShaderMaterial({ ...blend,
+    uniforms:{ map:{value:tex}, time:{value:0}, show:{value:0}, focus:{value:0}, dim:{value:1} },
+    vertexShader:VERT,
+    fragmentShader:`
+      varying vec2 vUv; uniform sampler2D map; uniform float time,show,focus,dim;
+      void main(){
+        float split=.0012;
+        vec3 c=vec3(texture2D(map,vUv-vec2(split,0.)).r, texture2D(map,vUv).g, texture2D(map,vUv+vec2(split,0.)).b);
+        float scan=.9+.1*sin(vUv.y*620.);
+        float d=abs(vUv.y-.5)*2.;                       // opens from the middle outward
+        float open=step(d,show);
+        float edge=smoothstep(.05,0.,abs(d-show))*step(show,.995)*step(.005,show);
+        gl_FragColor=vec4(c*scan*open*dim*(.78+.42*focus)+vec3(.35,.75,1.)*edge,1.);
+      }`
+  });
+}
+
+/* ───────── The big curved screen ───────── */
+const shellMat = new THREE.ShaderMaterial({ ...blend,
+  uniforms:{ time:{value:0}, show:{value:0}, gaze:{value:new THREE.Vector2()}, dim:{value:1} },
+  vertexShader:VERT,
+  fragmentShader:`
+    varying vec2 vUv; uniform float time,show,dim; uniform vec2 gaze;
+    float line(float v,float w){ float f=fwidth(v); return 1.-smoothstep(w*f,(w+1.)*f,abs(fract(v-.5)-.5)); }
+    void main(){
+      vec2 p=vUv*2.-1.;
+      vec2 e=1.-abs(p);
+      // notched outline
+      vec2 q=vec2(e.x*5.2,e.y*2.); float cut=min(min(q.x,q.y),(q.x+q.y-.34)*.7071);
+      if(cut<0.) discard;
+      float w=fwidth(cut);
+      float rim=1.-smoothstep(w*1.2,w*2.6,cut);
+      float halo=exp(-cut*9.)*.16;
+      float grid=max(line(vUv.x*42.,.2),line(vUv.y*18.,.2))*.05;
+      vec2 c=abs(fract(vec2(vUv.x*42.,vUv.y*18.)-.5)-.5); float dots=(1.-smoothstep(.03,.07,length(c)))*.16;
+      float near=exp(-dot((p-gaze)*vec2(2.6,1.2),(p-gaze)*vec2(2.6,1.2))*2.2);   // grid lights up where you face
+      float sweep=${calm ? '0.' : 'exp(-60.*abs(fract(vUv.y+time*.045)-.5))*.10'};
+      vec3 col=vec3(.25,.62,.9)*(rim*.95+halo+(grid+dots)*(.55+2.6*near)+sweep+.012);
+      gl_FragColor=vec4(col*dim*step(abs(p.x),show*1.01),1.);
+    }`
+});
+const shell = new THREE.Mesh(curved(158, 2.95, CFG.radius + .45, 96), shellMat);
+rig.add(shell);
+
+/* ───────── Panels drawn on 2D canvases ───────── */
+const panels = [];
+function makePanel({ name, at, arc, y = 0, h, w, hz, draw, r = CFG.radius, focusable = false }) {
+  const cv = document.createElement('canvas');
+  const Q = CFG.sharpness, H = Math.round(w * h / (arc * D2R * r));
+  cv.width = w * Q; cv.height = H * Q;
+  const g = cv.getContext('2d'); g.scale(Q, Q);
+  const tex = new THREE.CanvasTexture(cv);
+  tex.premultiplyAlpha = true; tex.anisotropy = 8;
+  const mesh = new THREE.Mesh(curved(arc, h, r), holoMaterial(tex));
+  const pivot = new THREE.Group(); pivot.position.y = y; pivot.rotation.y = -at * D2R; pivot.add(mesh); rig.add(pivot);
+  const p = { name, at, cv:{ width:w, height:H }, g, tex, mesh, pivot, hz, draw, last:-1, focusable, arc, h, open:0, focus:0, delay:.25 + Math.abs(at) * .009 };
+  mesh.userData.panel = p; panels.push(p);
+  return p;
+}
+function text(g, s, x, y, size, color = ICE, weight = 300, align = 'left') {
+  g.font = `${weight} ${size}px ${FONT}`; g.fillStyle = color; g.textAlign = align; g.textBaseline = 'alphabetic'; g.fillText(s, x, y);
+}
+function rule(g, x1, y1, x2, y2, color = LINE, width = 2) {
+  g.strokeStyle = color; g.lineWidth = width; g.beginPath(); g.moveTo(x1, y1); g.lineTo(x2, y2); g.stroke();
+}
+function frame(p, title) {
+  const { g, cv:{ width:w, height:h }, focus } = p, c = focus > .5 ? AMBER : LINE;
+  g.clearRect(0, 0, w, h);
+  g.beginPath(); g.moveTo(44, 6); g.lineTo(w - 6, 6); g.lineTo(w - 6, h - 44); g.lineTo(w - 44, h - 6); g.lineTo(6, h - 6); g.lineTo(6, 44); g.closePath();
+  g.fillStyle = 'rgba(30,110,170,.17)'; g.fill(); g.strokeStyle = c; g.lineWidth = 3; g.stroke();
+  text(g, title, 44, 74, 38, focus > .5 ? AMBER : ICE, 500);
+  rule(g, 44, 98, w - 44, 98, c, 2);
+  if (p === S.open) text(g, `${S.handsReady ? 'Pinch' : phone ? 'Tap' : 'Click'} to close`, w - 44, 74, 28, DIM, 300, 'right');
+}
+function meter(g, x, y, w, v, color = ICE) {
+  const n = 28, gap = 4, bw = (w - gap * (n - 1)) / n;
+  for (let i = 0; i < n; i++) { g.fillStyle = i / n < v ? color : 'rgba(70,150,200,.25)'; g.fillRect(x + i * (bw + gap), y, bw, 20); }
+}
+const deg = v => `${Math.round(v / D2R)}°`;
+
+/* Time */
+makePanel({ name:'Time', at:-33, arc:27, h:1.5, w:640, hz:4, focusable:true, draw(p) {
+  const { g, cv:{ width:w, height:h } } = p, d = new Date();
+  frame(p, 'Time');
+  const cx = w / 2, cy = 340, R = 195, sec = d.getSeconds(), day = (d.getHours() * 60 + d.getMinutes()) / 1440;
+  for (let i = 0; i < 60; i++) {
+    const a = i * 6 * D2R - Math.PI / 2, on = i <= sec, r0 = R - (i % 5 ? 16 : 28);
+    rule(g, cx + Math.cos(a) * r0, cy + Math.sin(a) * r0, cx + Math.cos(a) * R, cy + Math.sin(a) * R, on ? ICE : 'rgba(80,160,210,.4)', on ? 5 : 3);
+  }
+  const [hh, mm] = d.toLocaleTimeString([], { hour:'2-digit', minute:'2-digit', hour12:false }).split(':');
+  text(g, `${hh}:${mm}`, cx, cy + 40, 122, WHITE, 300, 'center');
+  text(g, d.toLocaleDateString([], { weekday:'long' }), 44, 622, 46, WHITE);
+  text(g, d.toLocaleDateString([], { day:'numeric', month:'long' }), 44, 674, 38, DIM);
+  text(g, `${Math.round(day * 100)}% of today`, 44, h - 88, 30, DIM);
+  meter(g, 44, h - 68, w - 100, day);
+}});
+
+/* This device: real readings only */
+let battery = null;
+navigator.getBattery?.().then(b => battery = b).catch(() => {});
+makePanel({ name:'Device', at:-60, arc:24, h:1.5, w:560, hz:3, focusable:true, draw(p) {
+  const { g, cv:{ width:w, height:h } } = p, net = navigator.connection;
+  frame(p, 'Device');
+  let y = 165;
+  const row = (label, value, v, color) => {
+    text(g, label, 44, y, 32, DIM); text(g, value, w - 44, y, 40, WHITE, 300, 'right');
+    if (v != null) meter(g, 44, y + 20, w - 88, v, color);
+    y += v != null ? 118 : 78;
+  };
+  if (battery) row(battery.charging ? 'Battery, charging' : 'Battery', `${Math.round(battery.level * 100)}%`, battery.level, battery.level < .2 ? AMBER : ICE);
+  row('Frame rate', `${Math.round(S.fps)} fps`, clamp(S.fps / 60, 0, 1), S.fps < 25 ? AMBER : ICE);
+  row('Network', navigator.onLine ? (net?.downlink ? `${net.downlink} Mbps` : 'Online') : 'Offline');
+  const ct = vid.srcObject?.getVideoTracks()[0]?.getSettings();
+  row('Camera', ct ? `${ct.height}p, ${Math.round(ct.frameRate)} fps` : 'Off');
+  row('Display', `${canvas.width} × ${canvas.height}`);
+  const top = y + 10, bot = h - 60; text(g, 'Frame rate, last minute', 44, top, 28, DIM);
+  g.beginPath(); S.fpsLog.forEach((f, i) => { const x = 44 + i / 59 * (w - 100), yy = bot - clamp(f / 75, 0, 1) * (bot - top - 30); i ? g.lineTo(x, yy) : g.moveTo(x, yy); });
+  g.strokeStyle = ICE; g.lineWidth = 3; g.stroke(); rule(g, 44, bot, w - 56, bot, LINE, 2);
+}});
+
+/* Your head, drawn from the live face mesh */
+makePanel({ name:'Head', at:33, arc:27, h:1.5, w:640, hz:30, focusable:true, draw(p) {
+  const { g, cv:{ width:w, height:h } } = p;
+  frame(p, 'Head');
+  const cx = w / 2, cy = 330;
+  if (S.face) {
+    const f = S.face, a = f.aspect, c = f[1], s = 330 / Math.max(.05, Math.hypot((f[10].x - f[152].x) * a, f[10].y - f[152].y));
+    f.forEach((q, i) => {
+      const near = clamp(.55 - q.z * 4, .25, 1);
+      g.fillStyle = `rgba(169,232,255,${near})`; const z = 2 + near * 2.4;
+      g.fillRect(cx - (q.x - c.x) * a * s - z / 2, cy + (q.y - c.y) * s - z / 2, z, z);
+    });
+  } else {
+    // artificial horizon when there is no face mesh to draw
+    g.save(); g.beginPath(); g.arc(cx, cy, 190, 0, 7); g.strokeStyle = LINE; g.lineWidth = 3; g.stroke(); g.clip();
+    g.translate(cx, cy); g.rotate(-head.roll);
+    for (let i = -6; i <= 6; i++) { const yy = head.pitch / D2R * 6 - i * 60, L = i ? (i % 2 ? 46 : 84) : 190; rule(g, -L, yy, L, yy, i ? DIM : WHITE, i ? 2 : 4); }
+    g.restore(); rule(g, cx - 26, cy, cx + 26, cy, AMBER, 4); rule(g, cx, cy - 26, cx, cy + 26, AMBER, 4);
+  }
+  [['Turn', head.yaw], ['Tilt up', head.pitch], ['Lean', head.roll]].forEach(([n, v], i) => {
+    const y = 640 + i * 66, mid = w / 2 + 20, half = 150;
+    text(g, n, 44, y, 32, DIM); text(g, deg(v), w - 44, y, 40, WHITE, 300, 'right');
+    rule(g, mid - half, y - 11, mid + half, y - 11, LINE, 2); rule(g, mid, y - 22, mid, y, DIM, 2);
+    g.fillStyle = ICE; const e = clamp(v / (45 * D2R), -1, 1) * half; g.fillRect(Math.min(mid, mid + e), y - 17, Math.abs(e), 12);
+  });
+}});
+
+/* Weather: asks for location only when clicked */
+const wx = { state:'idle' };
+const WMO = c => c === 0 ? 'Clear' : c < 3 ? 'Partly cloudy' : c === 3 ? 'Overcast' : c < 50 ? 'Fog' : c < 60 ? 'Drizzle' : c < 70 ? 'Rain' : c < 80 ? 'Snow' : c < 83 ? 'Showers' : c < 90 ? 'Snow showers' : 'Thunderstorm';
+function loadWeather() {
+  if (wx.state === 'busy') return;
+  if (!navigator.geolocation) { wx.state = 'fail'; return; }
+  wx.state = 'busy';
+  navigator.geolocation.getCurrentPosition(async pos => {
+    try {
+      const { latitude:a, longitude:b } = pos.coords;
+      const r = await fetch(`https://api.open-meteo.com/v1/forecast?latitude=${a.toFixed(1)}&longitude=${b.toFixed(1)}&current=temperature_2m,relative_humidity_2m,wind_speed_10m,weather_code&hourly=temperature_2m&forecast_hours=12&timezone=auto`);
+      if (!r.ok) throw 0;
+      const j = await r.json(); wx.now = j.current; wx.hours = j.hourly.temperature_2m; wx.state = 'ok';
+    } catch { wx.state = 'fail'; }
+  }, () => wx.state = 'fail', { timeout:12000 });
+}
+const weather = makePanel({ name:'Weather', at:60, arc:24, h:1.5, w:560, hz:3, focusable:true, draw(p) {
+  const { g, cv:{ width:w, height:h } } = p;
+  frame(p, 'Weather');
+  if (wx.state !== 'ok') {
+    const t = { idle:['Select this panel', 'to load the weather', 'where you are.'], busy:['Finding you…'], fail:['No weather yet.', 'Allow location, then', 'select to try again.'] }[wx.state];
+    t.forEach((s, i) => text(g, s, 44, 190 + i * 52, 40, i ? DIM : WHITE)); return;
+  }
+  const n = wx.now;
+  text(g, `${Math.round(n.temperature_2m)}°`, 36, 290, 190, WHITE);
+  text(g, WMO(n.weather_code), 44, 362, 46, ICE);
+  text(g, 'Humidity', 44, 450, 32, DIM); text(g, `${n.relative_humidity_2m}%`, w - 44, 450, 40, WHITE, 300, 'right'); meter(g, 44, 470, w - 88, n.relative_humidity_2m / 100);
+  text(g, 'Wind', 44, 562, 32, DIM); text(g, `${Math.round(n.wind_speed_10m)} km/h`, w - 44, 562, 40, WHITE, 300, 'right');
+  const T = wx.hours, lo = Math.min(...T), hi = Math.max(...T), top = 670, bot = h - 60;
+  text(g, `Next 12 hours, ${Math.round(lo)}° to ${Math.round(hi)}°`, 44, 636, 30, DIM);
+  g.beginPath(); T.forEach((v, i) => { const x = 44 + i / (T.length - 1) * (w - 100), y = bot - (v - lo) / (hi - lo || 1) * (bot - top); i ? g.lineTo(x, y) : g.moveTo(x, y); });
+  g.strokeStyle = ICE; g.lineWidth = 4; g.stroke();
+}});
+
+/* Direction tape along the top */
+makePanel({ name:'tape', at:0, arc:76, y:1.12, h:.24, w:1536, hz:60, draw({ g, cv:{ width:w, height:h } }) {
+  g.clearRect(0, 0, w, h);
+  const c = head.yaw / D2R, px = w / 90;
+  for (let a = Math.ceil((c - 45) / 5) * 5; a <= c + 45; a += 5) {
+    const x = w / 2 + (a - c) * px, k = 1 - Math.abs(a - c) / 46, big = a % 15 === 0;
+    g.globalAlpha = clamp(k * 1.6, 0, 1);
+    rule(g, x, h - 8, x, h - (big ? 40 : 24), big ? ICE : LINE, big ? 4 : 3);
+    if (big) { let v = ((a + 180) % 360 + 360) % 360 - 180; text(g, v === 0 ? 'Centre' : `${v < 0 ? 'L' : 'R'} ${Math.abs(v)}`, x, h - 54, 34, v === 0 ? AMBER : ICE, 500, 'center'); }
+  }
+  g.globalAlpha = 1; g.fillStyle = AMBER; g.beginPath(); g.moveTo(w / 2, h - 22); g.lineTo(w / 2 - 11, h); g.lineTo(w / 2 + 11, h); g.fill();
+}});
+
+/* Status line along the bottom */
+let status = 'Starting';
+makePanel({ name:'status', at:0, arc:50, y:-1.08, h:.2, w:1200, hz:6, draw({ g, cv:{ width:w, height:h } }) {
+  g.clearRect(0, 0, w, h);
+  rule(g, 80, 10, w - 80, 10, LINE, 3); rule(g, w / 2 - 90, 10, w / 2 + 90, 10, ICE, 7);
+  text(g, status, w / 2, 76, 42, ICE, 300, 'center');
+}});
+
+/* ───────── Centre rings: outer turns with yaw, middle levels with roll, inner tracks pitch ───────── */
+function ring(size, z, paint) {
+  const cv = document.createElement('canvas'); cv.width = cv.height = 2048;
+  const g = cv.getContext('2d'); g.scale(2, 2); g.translate(512, 512); paint(g);
+  const t = new THREE.CanvasTexture(cv); t.anisotropy = 8;
+  const m = new THREE.Mesh(new THREE.PlaneGeometry(size, size), new THREE.MeshBasicMaterial({ ...blend, map:t, opacity:0 }));
+  m.position.z = z; rig.add(m); return m;
+}
+const arcs = (g, r, w, c, list) => { g.strokeStyle = c; g.lineWidth = w; list.forEach(([a, b]) => { g.beginPath(); g.arc(0, 0, r, a * D2R, b * D2R); g.stroke(); }); };
+const rOuter = ring(1.5, -CFG.radius - .1, g => {
+  arcs(g, 490, 3, LINE, [[0, 360]]);
+  for (let i = 0; i < 120; i++) { g.save(); g.rotate(i * 3 * D2R); rule(g, 0, -484, 0, i % 10 ? -468 : -446, i % 10 ? LINE : ICE, i % 10 ? 3 : 5); g.restore(); }
+  arcs(g, 424, 12, 'rgba(120,205,245,.55)', [[-20, 28], [70, 92], [160, 208], [250, 272]]);
+});
+const rMid = ring(1.22, -CFG.radius + .12, g => {
+  arcs(g, 480, 5, ICE, [[-38, 38], [142, 218]]);
+  arcs(g, 452, 2, LINE, [[-60, 60], [120, 240]]);
+  [-1, 1].forEach(s => { rule(g, s * 480, 0, s * 380, 0, ICE, 6); rule(g, s * 380, 0, s * 380, 26, ICE, 6); });
+});
+const rIn = ring(.42, -CFG.radius + .42, g => {
+  arcs(g, 400, 14, AMBER, [[20, 70], [110, 160], [200, 250], [290, 340]]);
+  arcs(g, 24, 48, WHITE, [[0, 360]].map(() => [0, 0.01])); g.fillStyle = WHITE; g.beginPath(); g.arc(0, 0, 20, 0, 7); g.fill();
+});
+const rings = [rOuter, rMid, rIn];
+
+/* Loose light motes, for depth */
+const N = 260, pts = new Float32Array(N * 3);
+for (let i = 0; i < N; i++) { const a = (Math.random() - .5) * 2.8, r = 1.7 + Math.random() * 2.6; pts.set([Math.sin(a) * r, (Math.random() - .5) * 3, -Math.cos(a) * r], i * 3); }
+const motes = new THREE.Points(new THREE.BufferGeometry().setAttribute('position', new THREE.BufferAttribute(pts, 3)),
+  new THREE.PointsMaterial({ ...blend, color:0x4fa8dc, size:.012, opacity:0 }));
+scene.add(motes);
+
+/* ───────── Webcam head tracking ───────── */
+const vid = $('cam');
+let zero = null, warm = [];
+const say = m => { $('msg').textContent = m; };
+
+async function openCamera(facing) {
+  if (!navigator.mediaDevices?.getUserMedia) throw new Error('insecure');
+  const st = await navigator.mediaDevices.getUserMedia({ audio:false, video:{ facingMode:facing, width:{ ideal:CFG.camera[0] }, height:{ ideal:CFG.camera[1] }, frameRate:{ ideal:CFG.camera[2] } } });
+  for (const v of [vid, $('cam2')]) { v.srcObject = st; await v.play(); }
+}
+const loadScript = src => new Promise((ok, no) => { const s = document.createElement('script'); s.src = src; s.crossOrigin = 'anonymous'; s.onload = ok; s.onerror = () => no(new Error('library')); document.head.append(s); });
+
+function readFace(lm) {
+  const a = vid.videoWidth / vid.videoHeight, d = (i, j, k) => (lm[i][k] - lm[j][k]);
+  const wide = d(454, 234, 'x') * a, tall = d(152, 10, 'y');
+  const p = {
+    yaw:  Math.atan2(d(234, 454, 'z') * a, wide),
+    pitch:Math.atan2(d(10, 152, 'z') * a, tall),
+    roll: Math.atan2(d(33, 263, 'y'), d(263, 33, 'x') * a),
+    x: .5 - (lm[234].x + lm[454].x) / 2,
+    y: .5 - (lm[10].y + lm[152].y) / 2,
+    z: Math.hypot(d(10, 152, 'x') * a, tall, d(10, 152, 'z') * a)      // face size: bigger = closer
+  };
+  lm.aspect = a; S.face = lm; S.faceSeen = performance.now();
+  if (!zero) {                                                        // first frames set "straight ahead"
+    warm.push(p); if (warm.length < 20) return; warm = warm.slice(8);  // skip the settling frames
+    zero = {}; for (const k in p) zero[k] = warm.reduce((s, q) => s + q[k], 0) / warm.length; warm = [];
+  }
+  for (const k in p) raw[k] = p[k] - zero[k];
+}
+async function startFace() {
+  status = 'Loading head tracking';
+  await loadScript(FACE_LIB + 'face_mesh.js');
+  const fm = new window.FaceMesh({ locateFile:f => FACE_LIB + f });
+  fm.setOptions({ maxNumFaces:1, refineLandmarks:false, minDetectionConfidence:.5, minTrackingConfidence:.5 });
+  fm.onResults(r => r.multiFaceLandmarks?.[0] ? readFace(r.multiFaceLandmarks[0]) : 0);
+  await fm.initialize();
+  trackers.push(fm); runTrackers();
+}
+
+/* ───────── Selecting a panel ───────── */
+let audio;
+function blip(up) {
+  if (!CFG.sound) return;
+  try {
+    audio ??= new AudioContext(); const t = audio.currentTime, o = audio.createOscillator(), v = audio.createGain();
+    o.frequency.setValueAtTime(up ? 620 : 880, t); o.frequency.exponentialRampToValueAtTime(up ? 1240 : 440, t + .09);
+    v.gain.setValueAtTime(.06, t); v.gain.exponentialRampToValueAtTime(.0001, t + .16); o.connect(v).connect(audio.destination); o.start(t); o.stop(t + .17);
+  } catch {}
+}
+function select(p) {                      // open the panel; if one is already open, close it
+  if (!S.started) return;
+  if (S.open) { if (S.open === weather && wx.state === 'fail') { loadWeather(); blip(true); } else { S.open = null; blip(false); } S.pulse = 1; return; }
+  if (!p) return;
+  S.open = p; S.pulse = 1; blip(true);
+  if (p === weather && wx.state !== 'ok') loadWeather();
+}
+
+/* ───────── Pinch: thumb tip touches forefinger tip ───────── */
+let handLost = true, armed = false, openSince = 0, touching = 0, lastPinch = 0, smoothGap = 1;
+const focusLog = [];                      // raising a hand can nudge the head reading, so use the focus from just before
+function readHand(lm) {
+  const now = performance.now();
+  if (!lm) { if (now - S.handSeen > 300) handLost = true; return; }
+  const a = vid.videoWidth / vid.videoHeight;
+  const d = (i, j) => Math.hypot((lm[i].x - lm[j].x) * a, lm[i].y - lm[j].y, (lm[i].z - lm[j].z) * a * .5);
+  const size = Math.max(d(0, 5), d(0, 17), d(5, 17) * 1.4), g = d(4, 8) / size;
+  if (handLost) { handLost = false; touching = 0; smoothGap = g; armed = false; openSince = 0; }
+  smoothGap += (g - smoothGap) * .7; S.gap = smoothGap; S.handSeen = now;
+  const fist = d(8, 0) < d(5, 0) * .85;  // a closed fist is not a tap
+  // An open panel stays open: closing it needs the fingers clearly apart first, then a steady pinch
+  const closing = !!S.open;
+  if (g > CFG.pinchOpen && !fist) { openSince ||= now; if (now - openSince >= (closing ? 300 : 0)) armed = true; }
+  else openSince = 0;
+  touching = g < CFG.pinchClose && !fist ? touching + 1 : 0;
+  if (armed && touching >= (closing ? 2 : 1) && now - lastPinch > (closing ? 1000 : 400)) {
+    armed = false; lastPinch = now; S.lastOpen = 0;
+    const past = focusLog.filter(f => now - f.t >= 180 && now - f.t < 700).pop();
+    select(past?.p || S.best);
+  }
+}
+async function startHands() {
+  await loadScript(HAND_LIB + 'hands.js');
+  const h = new window.Hands({ locateFile:f => HAND_LIB + f });
+  h.setOptions({ maxNumHands:1, modelComplexity:phone ? 0 : 1, minDetectionConfidence:.5, minTrackingConfidence:.5 });
+  h.onResults(r => readHand(r.multiHandLandmarks?.[0]));
+  await h.initialize();
+  trackers.push(h); S.handsReady = true; runTrackers();
+}
+function handsFailed(e) { console.warn(e); say(`Pinch select could not load. ${phone ? 'Tap' : 'Click'} a panel to open it instead.`); setTimeout(() => say(''), 8000); }
+
+/* Face and hand take turns on the camera frames to keep things quick */
+const trackers = []; let running = false;
+function runTrackers() {
+  if (running) return; running = true;
+  let last = -1, turn = 0, at = 0;
+  (async function loop() {
+    if (vid.readyState >= 2 && vid.currentTime !== last && !document.hidden && performance.now() - at >= 1000 / CFG.trackFps - 4) { last = vid.currentTime; at = performance.now(); try { await trackers[turn++ % trackers.length].send({ image:vid }); } catch (e) { console.warn(e); } }
+    requestAnimationFrame(loop);
+  })();
+}
+
+/* ───────── Phone motion sensor ───────── */
+const qDev = new THREE.Quaternion(), qSoft = new THREE.Quaternion(), qYaw = new THREE.Quaternion(), qT = new THREE.Quaternion(), eul = new THREE.Euler();
+const qBack = new THREE.Quaternion(-Math.SQRT1_2, 0, 0, Math.SQRT1_2), UP = new THREE.Vector3(0, 1, 0), FWD = new THREE.Vector3(0, 0, 1);
+let gyroYaw0 = null, gyroOn = false;
+function onOrient(e) {
+  if (e.alpha == null) return;
+  gyroOn = true;
+  const o = (screen.orientation?.angle ?? window.orientation ?? 0) * D2R;
+  qDev.setFromEuler(eul.set(e.beta * D2R, e.alpha * D2R, -e.gamma * D2R, 'YXZ')).multiply(qBack).multiply(qT.setFromAxisAngle(FWD, -o));
+  if (gyroYaw0 === null) { gyroYaw0 = eul.setFromQuaternion(qDev, 'YXZ').y; }
+  qDev.premultiply(qYaw.setFromAxisAngle(UP, -gyroYaw0));
+  eul.setFromQuaternion(qDev, 'YXZ');
+  raw.yaw = -eul.y; raw.pitch = eul.x; raw.roll = -eul.z;
+}
+
+/* ───────── Mouse / touch ───────── */
+let drag = null, moved = 0;
+const ray = new THREE.Raycaster(), ndc = new THREE.Vector2();
+function hit(e) {
+  if (S.split) return null;
+  ndc.set(e.clientX / innerWidth * 2 - 1, 1 - e.clientY / innerHeight * 2); ray.setFromCamera(ndc, camera);
+  return ray.intersectObjects(panels.filter(p => p.focusable).map(p => p.mesh))[0]?.object.userData.panel;
+}
+const canvas = $('holo');
+addEventListener('pointermove', e => {
+  wake(); moved += Math.abs(e.movementX || 0) + Math.abs(e.movementY || 0);
+  canvas.style.cursor = S.started && hit(e) ? 'pointer' : '';
+  if (S.input !== 'mouse') return;
+  if (e.pointerType === 'mouse') {
+    const x = e.clientX / innerWidth * 2 - 1, y = 1 - e.clientY / innerHeight * 2;
+    raw.yaw = x * 32 * D2R; raw.pitch = y * 16 * D2R; raw.x = x * .1; raw.y = y * .06;
+  } else if (drag) {
+    raw.yaw = clamp(raw.yaw - (e.clientX - drag.x) * .0022, -.75, .75); raw.pitch = clamp(raw.pitch + (e.clientY - drag.y) * .0016, -.3, .3);
+    drag = { x:e.clientX, y:e.clientY };
+  }
+});
+canvas.addEventListener('pointerdown', e => { wake(); moved = 0; drag = { x:e.clientX, y:e.clientY }; });
+addEventListener('pointerup', () => drag = null); addEventListener('pointercancel', () => drag = null);
+canvas.addEventListener('click', e => { if (moved < 10 && !(S.open && S.handsReady)) select(S.split ? S.best : hit(e)); });
+
+/* ───────── Controls ───────── */
+let idleTimer;
+function wake() { $('bar').classList.remove('idle'); clearTimeout(idleTimer); idleTimer = setTimeout(() => $('bar').classList.add('idle'), 3500); }
+function syncBar() {
+  $('bMode').textContent = S.mode === 'follow' ? 'Mode: follows head' : 'Mode: look around';
+  $('bSee').setAttribute('aria-pressed', S.see); $('bSplit').setAttribute('aria-pressed', S.split);
+  document.body.classList.toggle('see', S.see); document.body.classList.toggle('split', S.split);
+}
+const act = {
+  mode() { S.mode = S.mode === 'follow' ? 'look' : 'follow'; syncBar(); },
+  see()  { if (!vid.srcObject) { say('Camera view needs the camera. Reload the page and choose “Start with camera”.'); setTimeout(() => say(''), 5000); return; } S.see = !S.see; syncBar(); },
+  centre() { zero = null; warm = []; gyroYaw0 = null; if (S.input === 'mouse') Object.assign(raw, { yaw:0, pitch:0, roll:0, x:0, y:0, z:0 }); },
+  split() { S.split = !S.split; syncBar(); },
+  full() { document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen?.().catch(() => {}); }
+};
+$('bMode').onclick = act.mode; $('bSee').onclick = act.see; $('bCentre').onclick = act.centre; $('bSplit').onclick = act.split; $('bFull').onclick = act.full;
+addEventListener('keydown', e => { if (!S.started || e.ctrlKey || e.metaKey || e.altKey) return; 
+  if ((e.key === 'Enter' || e.key === ' ') && e.target.tagName !== 'BUTTON') { e.preventDefault(); return select(S.best); }
+  if (e.key === 'Escape') { if (S.open) select(); return; }
+  const f = { m:'mode', v:'see', c:'centre', s:'split', f:'full' }[e.key.toLowerCase()]; if (f) { wake(); act[f](); } });
+if (!document.fullscreenEnabled) $('bFull').hidden = true;
+
+function begin() { S.started = true; S.t0 = performance.now(); $('gate').classList.add('gone'); $('bar').hidden = false; syncBar(); wake(); }
+function fallBack(err) {
+  S.input = 'mouse'; S.face = null;
+  const how = phone ? 'Drag to look around.' : 'Your mouse steers the screen for now.';
+  const why = err.message === 'insecure' ? 'The browser only allows the camera on https:// or localhost.'
+    : err.name === 'NotAllowedError' ? 'Camera access is blocked. Allow it in the address bar, then reload.'
+    : err.name === 'NotFoundError' ? 'No camera was found.'
+    : err.name === 'NotReadableError' ? 'Another app is using the camera. Close it, then reload.'
+    : 'Head tracking could not load. Check your internet connection, then reload.';
+  say(`${why} ${how}`); setTimeout(() => say(''), 9000);
+}
+if (phone) {
+  $('intro').textContent = 'A curved holographic screen that hangs in the air around you. Turn with your phone to look around it. Hold a hand in front of the camera and tap thumb and forefinger together to open a panel. The camera video never leaves this device.';
+  $('goMouse').textContent = 'Drag to look instead';
+}
+$('goMouse').onclick = () => { S.input = 'mouse'; begin(); };
+$('goCam').onclick = async () => {
+  $('goCam').disabled = true;
+  if (phone) {
+    try { const P = window.DeviceOrientationEvent?.requestPermission; if (P) await P.call(DeviceOrientationEvent); } catch {}
+    addEventListener('deviceorientation', onOrient);
+    S.input = 'gyro';
+    try { await openCamera('environment'); S.see = true; } catch (e) { say('No camera view, but the motion sensor can still steer the screen.'); setTimeout(() => say(''), 6000); }
+    begin(); if (vid.srcObject) startHands().catch(handsFailed);
+    setTimeout(() => { if (!gyroOn) { S.input = 'mouse'; say('No motion sensor signal. It needs https:// and permission. Drag to look around instead.'); setTimeout(() => say(''), 9000); } }, 2500);
+    return;
+  }
+  try {
+    await openCamera('user'); document.body.classList.add('front');
+    S.input = 'face'; for (const k in raw) raw[k] = 0; begin(); await startFace(); startHands().catch(handsFailed);
+  } catch (e) { console.warn(e); if (!S.started) begin(); fallBack(e); }
+};
+
+/* Keeps motion smooth: trims resolution a little when frames drop, restores it when there is room */
+let calmFor = 0, waitUp = 8, hold = 0;
+function governor(sec) {
+  if (sec < 8 || document.hidden || now0() < hold) { calmFor = 0; return; }
+  if (S.fps < 48 && ratio > 1) { ratio = Math.max(1, ratio * .85); waitUp = Math.min(120, waitUp * 2); calmFor = 0; hold = now0() + 3; resize(); }
+  else if (S.fps > 57 && ratio < maxRatio) { if (++calmFor >= waitUp) { ratio = Math.min(maxRatio, ratio * 1.15); calmFor = 0; hold = now0() + 3; resize(); } }
+  else calmFor = 0;
+}
+const now0 = () => performance.now() / 1000;
+
+/* ───────── Main loop ───────── */
+let prev = performance.now(), fpsTick = 0;
+const view = { back:1.6 }, target = new THREE.Quaternion(), e2 = new THREE.Euler();
+function tick(now) {
+  const dt = Math.min(.1, (now - prev) / 1000) || .016; prev = now;
+  S.fps += (1 / dt - S.fps) * .05;
+  if ((fpsTick += dt) > 1) { fpsTick = 0; S.fpsLog.push(S.fps); if (S.fpsLog.length > 60) S.fpsLog.shift(); if (S.started) governor((now - S.t0) / 1000); }
+
+  // Smooth the pose: steady when you are still, quick when you move
+  for (const k in head) { const d = raw[k] - head[k], rate = 5 + Math.min(16, Math.abs(d) * 90); head[k] += d * (1 - Math.exp(-rate * dt)); }
+
+  const gyro = S.input === 'gyro', look = S.mode === 'look', wideView = innerWidth / innerHeight > 1.25 && !S.split;
+  const back = gyro || S.split || !wideView ? 0 : look ? .9 : 1.6;
+  view.back += (back - view.back) * (1 - Math.exp(-4 * dt));
+  const ez = 1 - Math.exp(-9 * dt);
+
+  if (gyro) {
+    qSoft.slerp(qDev, 1 - Math.exp(-7 * dt));
+    camera.position.set(0, 0, 0); rig.position.set(0, 0, 0);
+    if (look) { camera.quaternion.slerp(qDev, 1 - Math.exp(-22 * dt)); rig.quaternion.slerp(target.identity(), ez); }
+    else { camera.quaternion.identity(); rig.quaternion.copy(qDev).invert().multiply(qSoft); }   // locked to you, with a little lag
+  } else if (look) {
+    e2.set(clamp(head.pitch * CFG.lookTurn, -.7, .7), clamp(-head.yaw * CFG.lookTurn, -1.25, 1.25), 0, 'YXZ');
+    camera.quaternion.slerp(target.setFromEuler(e2), ez);
+    camera.position.set(head.x * 1.2, head.y * .8, view.back - clamp(head.z * 1.5, -.5, .8));
+    rig.position.lerp(new THREE.Vector3(), ez); rig.quaternion.slerp(target.identity(), ez);
+  } else {
+    camera.quaternion.slerp(target.identity(), ez); camera.position.set(0, 0, view.back);
+    e2.set(clamp(head.pitch * CFG.followTurn, -.25, .25), clamp(-head.yaw * CFG.followTurn, -.32, .32), -head.roll * .9, 'YXZ');
+    rig.quaternion.slerp(target.setFromEuler(e2), ez);
+    rig.position.lerp(new THREE.Vector3(clamp(head.x * CFG.followShift, -.7, .7), clamp(head.y * CFG.followShift, -.45, .45), clamp(head.z * 1.4, -.5, .7)), ez);
+  }
+
+  // The panel you turn toward comes forward
+  const t = S.started ? (now - S.t0) / 1000 : -1, facing = head.yaw / D2R * (gyro ? 1 : 2);
+  let best = null, gap = 15;
+  if (S.started) for (const p of panels) if (p.focusable) { const g = Math.abs(p.at - clamp(facing, -62, 62)) - (p === S.best ? 4 : 0); if (g < gap) { gap = g; best = p; } }
+  if (S.open) best = S.open;
+  S.best = best; focusLog.push({ t:now, p:best }); while (now - focusLog[0].t > 1200) focusLog.shift();
+  S.pulse *= Math.exp(-5 * dt); S.openAmt += ((S.open ? 1 : 0) - S.openAmt) * (1 - Math.exp(-7 * dt));
+  const asp = innerWidth / innerHeight * (S.split ? .5 : 1), tall = 2 * (view.back + 1.9) * Math.tan((S.split ? 80 : camera.fov) * D2R / 2);
+  for (const p of panels) {
+    const f0 = p.focus > .5; p.focus += ((p === best ? 1 : 0) - p.focus) * (1 - Math.exp(-8 * dt));
+    if (p.focusable) {
+      p.open += ((p === S.open ? 1 : 0) - p.open) * (1 - Math.exp(-7 * dt));
+      // open panel: grow to fill most of the view, 1.9 units in front of you
+      const big = Math.min(.7 * tall / p.h, .84 * tall * asp / (p.arc * D2R * CFG.radius)), k = 1 + (big - 1) * p.open;
+      p.mesh.scale.setScalar(k);
+      p.mesh.position.z = THREE.MathUtils.lerp(p.focus * .34, CFG.radius * k - 1.9, p.open);
+      p.pivot.rotation.y = -p.at * (1 - (look ? 0 : .1) * p.focus) * (1 - (look ? 0 : p.open)) * D2R;
+    }
+    const u = p.mesh.material.uniforms; u.time.value = now / 1000; u.focus.value = p.focus + (p === best ? S.pulse * .8 : 0); u.dim.value = 1 - .88 * S.openAmt * (p.focusable ? 1 - p.open : 1.13);
+    const s = clamp((t - p.delay) / .7, 0, 1); u.show.value = S.started ? (calm ? +(t > 0) : 1 - (1 - s) ** 3) : 0;
+    if (S.started && (now / 1000 - p.last > 1 / p.hz || f0 !== p.focus > .5)) { p.last = now / 1000; p.draw(p); p.tex.needsUpdate = true; }
+  }
+
+  const s = S.started ? clamp(t / 1.1, 0, 1) : 0;
+  shellMat.uniforms.show.value = S.started ? 1 - (1 - s) ** 3 : 1;
+  shellMat.uniforms.dim.value = 1 - .75 * S.openAmt;
+  shellMat.uniforms.time.value = now / 1000;
+  shellMat.uniforms.gaze.value.set(clamp(facing / 79, -1, 1), clamp(head.pitch * 2.5, -1, 1));
+  const drift = calm ? 0 : now / 1000;
+  rOuter.rotation.z = head.yaw * 1.5 + drift * .03; rMid.rotation.z = gyro && look ? 0 : head.roll * .9; rIn.rotation.z = -drift * .12;
+  rIn.position.set(head.yaw * .25, head.pitch * .4, rIn.position.z);
+  rings.forEach((r, i) => r.material.opacity = S.started ? clamp((t - .2 - i * .15) / .6, 0, 1) * (i ? .9 : .7) * (1 - .92 * S.openAmt) : .5);
+  // the amber ring closes as your thumb and forefinger come together
+  const hand = now - S.handSeen < 350, grip = hand ? clamp(.45 + S.gap * .8, .45, 1.3) : 1;
+  rIn.scale.setScalar(rIn.scale.x + (grip + S.pulse * .5 - rIn.scale.x) * (1 - Math.exp(-16 * dt)));
+  motes.material.opacity = .7; motes.rotation.y = drift * .008;
+
+  if (S.input === 'face' && S.started) {
+    const lost = now - S.faceSeen > 1200;
+    if (S.faceSeen) status = lost ? 'Face not found. Sit facing the camera in good light.' : !zero ? 'Look straight ahead' : best ? best.name : 'Tracking your head';
+    if (lost && S.faceSeen) S.face = null;
+  } else status = best ? best.name : S.input === 'gyro' ? 'Turn to look around' : phone ? 'Drag to look around' : 'Mouse control';
+
+  const how = S.handsReady ? 'pinch' : phone ? 'tap' : 'click';
+  if (best && status === best.name) status = `${best.name}: ${how} to open`;
+
+  if (S.split) {
+    const w = innerWidth, h = innerHeight;
+    camera.fov = 80; camera.aspect = w / h; camera.updateProjectionMatrix(); camera.updateMatrixWorld(); stereo.aspect = .5; stereo.update(camera);
+    renderer.setScissorTest(true);
+    [stereo.cameraL, stereo.cameraR].forEach((c, i) => { renderer.setViewport(i * w / 2, 0, w / 2, h); renderer.setScissor(i * w / 2, 0, w / 2, h); renderer.render(scene, c); });
+    renderer.setScissorTest(false); renderer.setViewport(0, 0, w, h);
+  } else {
+    camera.aspect = innerWidth / innerHeight; camera.fov = clamp(2 * Math.atan(.42 / camera.aspect) / D2R, 62, 88); camera.updateProjectionMatrix();
+    composer.render(dt);
+  }
+  requestAnimationFrame(tick);
+}
+Promise.allSettled([document.fonts.load(`300 40px ${FONT}`), document.fonts.load(`500 40px ${FONT}`)]).then(() => panels.forEach(p => p.last = -1));
+requestAnimationFrame(tick);
+</script>
+</body>
+</html>
